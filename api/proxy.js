@@ -1,6 +1,7 @@
 export const config = {runtime: 'edge'};
 
-const MAX_BYTES = 25 * 1024 * 1024;
+// Vercel Functions have a 4.5 MB response limit. Leave headroom for platform framing.
+const MAX_BYTES = 4 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const TIMEOUT_MS = 15000;
 const ALLOWED_HOSTS = new Set([
@@ -63,7 +64,7 @@ async function fetchWithValidatedRedirects(initialUrl, signal) {
 
 async function readLimitedBody(response) {
     const declaredSize = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declaredSize) && declaredSize > MAX_BYTES) throw new Error('Remote snapshot exceeds the 25 MB limit.');
+    if (Number.isFinite(declaredSize) && declaredSize > MAX_BYTES) throw new Error('Remote snapshot exceeds the 4 MB proxy limit.');
     if (!response.body) return new Uint8Array();
     const reader = response.body.getReader();
     const chunks = [];
@@ -74,7 +75,7 @@ async function readLimitedBody(response) {
         size += value.byteLength;
         if (size > MAX_BYTES) {
             await reader.cancel();
-            throw new Error('Remote snapshot exceeds the 25 MB limit.');
+            throw new Error('Remote snapshot exceeds the 4 MB proxy limit.');
         }
         chunks.push(value);
     }

@@ -64,7 +64,7 @@ const confirmWorkspaceImport = document.getElementById('confirm-workspace-import
 
 const abyssOverlay = document.getElementById('abyss');
 
-const PROXY_URL = "api/proxy.js?url=";
+const PROXY_URL = "/api/proxy?url=";
 
 const NODE_RELATIVE_RADIUS = 20;
 const DEFAULT_GROUP = {name: "default", colour: "#b3b3b3", radius: 1};

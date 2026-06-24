@@ -157,7 +157,7 @@ async function checkedResponse(response) {
     return parseWorkspace(text);
 }
 
-export async function fetchRemoteWorkspace(input, proxyUrl = 'api/proxy.js?url=') {
+export async function fetchRemoteWorkspace(input, proxyUrl = '/api/proxy?url=') {
     const normalized = normalizeProviderUrl(input);
     try {
         return await checkedResponse(await fetch(normalized, {headers: {Accept: 'application/json'}}));
