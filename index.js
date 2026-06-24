@@ -1,12 +1,23 @@
+import {
+    WORKSPACE_SECTIONS,
+    applyWorkspaceSections,
+    createDataset,
+    createWorkspace,
+    parseWorkspace,
+    validateWorkspace
+} from './workspace-state.js';
+import {
+    WorkspaceStore,
+    createAutosave,
+    createShareUrl,
+    downloadJson,
+    fetchRemoteWorkspace,
+    readJsonFile
+} from './workspace-storage.js';
+import {mergeDatasets} from './graph-data.js';
+
 const elem = document.getElementById("graph");
 const Graph = new ForceGraph(elem);
-const db = idb.openDB('umsugraph', 1, {
-    upgrade(db) {
-        if (!db.objectStoreNames.contains('app')) {
-            db.createObjectStore('app');
-        }
-    }
-});
 
 const sidebarToggleButton = document.getElementById("sidebar-toggle");
 
@@ -14,28 +25,44 @@ const dataSection = document.getElementById('data-section');
 const groupsSection = document.getElementById('groups-section');
 const forcesSection = document.getElementById('forces-section');
 const labelsSection = document.getElementById('labels-section');
+const statsSection = document.getElementById('stats-section');
 const storageSection = document.getElementById('storage-section');
 const searchSection = document.getElementById('search-section');
 
 const datasetList = document.getElementById('dataset-list');
 const uploadDatasetBtn = document.getElementById('upload-dataset-btn');
 const updateDatasetsBtn = document.getElementById('update-datasets-btn');
+const dataStatus = document.getElementById('data-status');
 
 const groupsList = document.getElementById('groups-list');
 const addGroupBtn = document.getElementById('add-group-btn');
 const searchInput = document.getElementById('search-input');
 const searchSuggestions = document.getElementById('search-suggestions');
 const searchResult = document.getElementById('search-result');
+const statsContent = document.getElementById('stats-content');
 
-const storeAutoloadCheckbox = document.getElementById('store-autoload-checkbox');
 const storeDataCheckbox = document.getElementById('store-data-checkbox');
 const storeGroupsCheckbox = document.getElementById('store-groups-checkbox');
 const storeForcesCheckbox = document.getElementById('store-forces-checkbox');
 const storeLabelsCheckbox = document.getElementById('store-labels-checkbox');
-const saveFileBtn = document.getElementById('save-file-btn');
-const loadFileBtn = document.getElementById('load-file-btn');
-const saveLocalBtn = document.getElementById('save-local-btn');
-const loadLocalBtn = document.getElementById('load-local-btn');
+const exportWorkspaceBtn = document.getElementById('export-workspace-btn');
+const importWorkspaceBtn = document.getElementById('import-workspace-btn');
+const resetWorkspaceBtn = document.getElementById('reset-workspace-btn');
+const storageSaveStatus = document.getElementById('storage-save-status');
+const storageSavedAt = document.getElementById('storage-saved-at');
+const storageFileStatus = document.getElementById('storage-file-status');
+const shareSourceUrl = document.getElementById('share-source-url');
+const copyShareLinkBtn = document.getElementById('copy-share-link-btn');
+const retrySharedWorkspaceBtn = document.getElementById('retry-shared-workspace-btn');
+const storageShareStatus = document.getElementById('storage-share-status');
+const legacyRecovery = document.getElementById('legacy-recovery');
+const downloadLegacyBtn = document.getElementById('download-legacy-btn');
+const importModal = document.getElementById('workspace-import-modal');
+const importSummary = document.getElementById('workspace-import-summary');
+const importSections = document.getElementById('workspace-import-sections');
+const importError = document.getElementById('workspace-import-error');
+const cancelWorkspaceImport = document.getElementById('cancel-workspace-import');
+const confirmWorkspaceImport = document.getElementById('confirm-workspace-import');
 
 const abyssOverlay = document.getElementById('abyss');
 
@@ -43,7 +70,9 @@ const PROXY_URL = "api/proxy.js?url=";
 
 const NODE_RELATIVE_RADIUS = 20;
 const DEFAULT_GROUP = {name: "default", colour: "#b3b3b3", radius: 1};
+const DEFAULT_GROUPS = [{tag: "club", colour: "#e0b152", radius: 1.5}, {tag: "person", colour: "#df5252"}];
 const LINK_COLOUR = "#3f3f3f";
+const STATS_HIGHLIGHT_COLOUR = "#f0c96f";
 
 const LINK_DISTANCE = 150;
 const LINK_STRENGTH = 2.1;
@@ -60,11 +89,51 @@ let nodeLabelAlphaLevel = '00';
 let nodeLabelFontSizeLevel = 0;
 let linkLabelAlphaLevel = '00';
 let linkLabelFontSizeLevel = 0;
+let statsHoveredNodeIds = null;
+let statsSelectedNodeIds = null;
 
 let datasets = [];
-let groups = [{tag: "club", colour: "#e0b152", radius: 1.5}, {tag: "person", colour: "#df5252"},];
+let groups = structuredClone(DEFAULT_GROUPS);
 let forces = {};
 let labels = {};
+let workspaceStore = null;
+let workspaceAutosave = null;
+let pendingImportWorkspace = null;
+let persistenceReady = false;
+
+function getAppState() {
+    return {datasets, groups, forces, labels};
+}
+
+function renderWorkspace() {
+    refreshDatasetList();
+    updateDatasets();
+    renderGroups();
+}
+
+function setAppState(nextState) {
+    datasets = nextState.datasets || [];
+    groups = nextState.groups || [];
+    forces = nextState.forces || {};
+    labels = nextState.labels || {};
+    renderWorkspace();
+}
+
+function scheduleWorkspaceSave() {
+    if (persistenceReady) workspaceAutosave?.schedule();
+}
+
+function commitWorkspaceChange({data = false, groupsChanged = false, renderDataList = true, renderGroupsList = false} = {}) {
+    if (data) {
+        if (renderDataList) refreshDatasetList();
+        updateDatasets();
+    }
+    if (groupsChanged) {
+        if (renderGroupsList) renderGroups();
+        else refreshGraph();
+    }
+    scheduleWorkspaceSave();
+}
 
 function clamp(num, min, max) {
     return Math.min(Math.max(num, min), max);
@@ -113,12 +182,14 @@ function getSubgraphs(nodes, links) {
                 const curr = queue.pop();
                 subgraph.push(curr);
                 for (const l of links) {
-                    if (l.source === curr && !visited.has(l.target)) {
-                        visited.add(l.target);
-                        queue.push(l.target);
-                    } else if (l.target === curr && !visited.has(l.source)) {
-                        visited.add(l.source);
-                        queue.push(l.source);
+                    const source = typeof l.source === 'object' ? l.source.id : l.source;
+                    const target = typeof l.target === 'object' ? l.target.id : l.target;
+                    if (source === curr && !visited.has(target)) {
+                        visited.add(target);
+                        queue.push(target);
+                    } else if (target === curr && !visited.has(source)) {
+                        visited.add(source);
+                        queue.push(source);
                     }
                 }
             }
@@ -126,6 +197,31 @@ function getSubgraphs(nodes, links) {
         }
     }
     return subgraphs;
+}
+
+function assignParallelLinkCurvatures(links) {
+    const linksByNodePair = {};
+    links.forEach(link => {
+        const sourceId = typeof link.source === 'object' ? link.source.id : link.source;
+        const targetId = typeof link.target === 'object' ? link.target.id : link.target;
+        const [firstId, secondId] = [String(sourceId), String(targetId)].sort();
+        const key = `${firstId}|${secondId}`;
+        if (!linksByNodePair[key]) linksByNodePair[key] = [];
+        linksByNodePair[key].push({link, sourceId: String(sourceId), firstId});
+    });
+
+    Object.values(linksByNodePair).forEach(group => {
+        const count = group.length;
+        group.forEach(({link, sourceId, firstId}, index) => {
+            if (count === 1) {
+                link._parallelCurvature = 0;
+                return;
+            }
+            const slot = index - (count - 1) / 2;
+            const direction = sourceId === firstId ? 1 : -1;
+            link._parallelCurvature = slot * 0.22 * direction;
+        });
+    });
 }
 
 // Calculate "mass" of each subgraph based on node radii
@@ -253,12 +349,16 @@ function linkLabelCanvas(link, ctx) {
     const end = link.target;
 
 
-    const textPos = Object.assign(...['x', 'y'].map(c => ({
-        [c]: start[c] + (end[c] - start[c]) / 2
-    })));
     const relLink = {x: end.x - start.x, y: end.y - start.y};
-
-
+    const linkLength = Math.hypot(relLink.x, relLink.y);
+    const curvature = link._parallelCurvature || 0;
+    const normal = linkLength === 0
+        ? {x: 0, y: 0}
+        : {x: -relLink.y / linkLength, y: relLink.x / linkLength};
+    const textPos = {
+        x: start.x + relLink.x / 2 + normal.x * linkLength * curvature / 2,
+        y: start.y + relLink.y / 2 + normal.y * linkLength * curvature / 2
+    };
     let textAngle = Math.atan2(relLink.y, relLink.x);
     if (textAngle > Math.PI / 2) textAngle = -(Math.PI - textAngle);
     if (textAngle < -Math.PI / 2) textAngle = -(-Math.PI - textAngle);
@@ -313,6 +413,11 @@ function closeSidebarSection(section) {
 function setupSidebar() {
     sidebarToggleButton.addEventListener("click", () => {
         toggleSidebar();
+    });
+    document.addEventListener('click', event => {
+        if (!event.target.closest('.stats-navigable')) {
+            clearStatsHighlight();
+        }
     });
     hideSidebar();
     openSidebarSection(searchSection);
@@ -387,7 +492,17 @@ function showSearchResult(query) {
     const description = node["desc_html"];
 
     const heading = document.createElement('h2');
-    heading.textContent = node.name;
+    const pageUrl = node.url || node.page_url || node.page || node.link;
+    if (pageUrl) {
+        const headingLink = document.createElement('a');
+        headingLink.href = pageUrl;
+        headingLink.textContent = node.name;
+        headingLink.target = '_blank';
+        headingLink.rel = 'noopener noreferrer';
+        heading.appendChild(headingLink);
+    } else {
+        heading.textContent = node.name;
+    }
 
     // Group links by their name
     const linksByName = {};
@@ -399,7 +514,17 @@ function showSearchResult(query) {
 
     const linksUl = document.createElement('div');
     linksUl.classList.add('node-links');
-    Object.entries(linksByName).forEach(([linkName, groupLinks]) => {
+    const executivePriority = ['president', 'vice president', 'secretary', 'treasurer'];
+    const orderedLinkGroups = Object.entries(linksByName).sort(([nameA], [nameB]) => {
+        const priorityA = executivePriority.indexOf(nameA.trim().toLowerCase());
+        const priorityB = executivePriority.indexOf(nameB.trim().toLowerCase());
+        if (priorityA !== -1 || priorityB !== -1) {
+            return (priorityA === -1 ? executivePriority.length : priorityA) -
+                (priorityB === -1 ? executivePriority.length : priorityB);
+        }
+        return 0;
+    });
+    orderedLinkGroups.forEach(([linkName, groupLinks]) => {
         // Parent div for the link name
         const groupDiv = document.createElement('div');
         groupDiv.classList.add('node-link-group');
@@ -429,18 +554,262 @@ function showSearchResult(query) {
         linksUl.appendChild(groupDiv);
     });
 
-    const descDiv = document.createElement('div');
-    descDiv.innerHTML = description;
-
-    const separator = document.createElement('hr');
-    separator.classList.add('separator');
-
     openSidebarSection(searchSection);
     searchResult.innerHTML = '';
     searchResult.appendChild(heading);
     searchResult.appendChild(linksUl);
-    searchResult.appendChild(separator);
-    searchResult.appendChild(descDiv);
+    if (description !== undefined && description !== null && description !== '') {
+        const separator = document.createElement('hr');
+        separator.classList.add('separator');
+        const descDiv = document.createElement('div');
+        descDiv.innerHTML = description;
+        searchResult.appendChild(separator);
+        searchResult.appendChild(descDiv);
+    }
+}
+
+function updateStats() {
+    const nodes = Array.isArray(workingDataset.nodes) ? workingDataset.nodes : [];
+    const links = Array.isArray(workingDataset.links) ? workingDataset.links : [];
+    statsHoveredNodeIds = null;
+    statsSelectedNodeIds = null;
+    statsContent.innerHTML = '';
+
+    if (nodes.length === 0) {
+        statsContent.textContent = 'No data loaded.';
+        return;
+    }
+
+    function createStatSection(title) {
+        const details = document.createElement('details');
+        details.className = 'stats-block';
+        const heading = document.createElement('summary');
+        heading.textContent = title;
+        const body = document.createElement('div');
+        body.className = 'stats-block-content';
+        details.append(heading, body);
+        statsContent.appendChild(details);
+        return body;
+    }
+
+    function panToNodeIds(nodeIds) {
+        const matchingNodes = nodes.filter(node => nodeIds.has(node.id) &&
+            Number.isFinite(node.x) && Number.isFinite(node.y));
+        if (matchingNodes.length === 0) return;
+        const centre = matchingNodes.reduce((sum, node) => ({
+            x: sum.x + node.x,
+            y: sum.y + node.y
+        }), {x: 0, y: 0});
+        Graph.centerAt(centre.x / matchingNodes.length, centre.y / matchingNodes.length, 600);
+    }
+
+    function makeNavigable(element, nodeIds) {
+        const matchingNodes = nodes.filter(node => nodeIds.has(node.id));
+        let selectedIndex = -1;
+        const updatePreview = () => {
+            if (matchingNodes.length === 0) return;
+            const previewNames = [];
+            const previewCount = Math.min(3, matchingNodes.length);
+            for (let offset = 1; offset <= previewCount; offset++) {
+                const node = matchingNodes[(selectedIndex + offset) % matchingNodes.length];
+                previewNames.push(node.name || node.id);
+            }
+            element.dataset.preview = `Next: ${previewNames.join(', ')}`;
+        };
+        element.classList.add('stats-navigable');
+        element.tabIndex = 0;
+        element.setAttribute('role', 'button');
+        if (element.title) {
+            element.setAttribute('aria-label', element.title);
+            element.removeAttribute('title');
+        }
+        updatePreview();
+        const highlight = () => {
+            statsHoveredNodeIds = nodeIds;
+            refreshGraph();
+        };
+        const stopHover = () => {
+            statsHoveredNodeIds = null;
+            refreshGraph();
+        };
+        const select = () => {
+            if (matchingNodes.length === 0) return;
+            selectedIndex = (selectedIndex + 1) % matchingNodes.length;
+            const selectedNode = matchingNodes[selectedIndex];
+            statsSelectedNodeIds = new Set([selectedNode.id]);
+            statsHoveredNodeIds = null;
+            refreshGraph();
+            searchSubmit(selectedNode.name);
+            updatePreview();
+        };
+        element.addEventListener('mouseenter', highlight);
+        element.addEventListener('mouseleave', stopHover);
+        element.addEventListener('focus', highlight);
+        element.addEventListener('blur', stopHover);
+        element.addEventListener('click', select);
+        element.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                select();
+            }
+        });
+    }
+
+    const overview = createStatSection('Overview');
+    const summary = document.createElement('p');
+    summary.className = 'stats-summary';
+    summary.textContent = `${nodes.length} nodes, ${links.length} links`;
+    overview.appendChild(summary);
+
+    const tagCounts = {};
+    nodes.forEach(node => {
+        (Array.isArray(node.tags) ? node.tags : []).forEach(tag => {
+            tagCounts[tag] = (tagCounts[tag] || 0) + 1;
+        });
+    });
+
+    const tagsSection = createStatSection('Tags');
+    const tagsList = document.createElement('div');
+    tagsList.className = 'stats-counts';
+    Object.entries(tagCounts)
+        .sort(([, countA], [, countB]) => countB - countA)
+        .forEach(([tag, count]) => {
+            const row = document.createElement('div');
+            row.className = 'stats-count-row';
+            row.title = `${count} node${count === 1 ? '' : 's'} tagged ${tag}`;
+            const term = document.createElement('span');
+            term.textContent = tag;
+            const value = document.createElement('span');
+            value.className = 'stats-count-value';
+            value.textContent = count;
+            row.append(term, value);
+            makeNavigable(row, new Set(nodes
+                .filter(node => Array.isArray(node.tags) && node.tags.includes(tag))
+                .map(node => node.id)));
+            tagsList.appendChild(row);
+        });
+    if (Object.keys(tagCounts).length === 0) tagsList.textContent = 'No tags.';
+    tagsSection.appendChild(tagsList);
+
+    const degreesByNodeId = Object.fromEntries(nodes.map(node => [node.id, 0]));
+    links.forEach(link => {
+        const sourceId = typeof link.source === 'object' ? link.source.id : link.source;
+        const targetId = typeof link.target === 'object' ? link.target.id : link.target;
+        if (sourceId in degreesByNodeId) degreesByNodeId[sourceId]++;
+        if (targetId in degreesByNodeId) degreesByNodeId[targetId]++;
+    });
+    const degreesByTag = {};
+    nodes.forEach(node => {
+        (Array.isArray(node.tags) ? node.tags : []).forEach(tag => {
+            if (!degreesByTag[tag]) degreesByTag[tag] = {};
+            const degree = degreesByNodeId[node.id];
+            degreesByTag[tag][degree] = (degreesByTag[tag][degree] || 0) + 1;
+        });
+    });
+
+    const degreeSection = createStatSection('Edges per node by tag');
+    Object.entries(degreesByTag)
+        .sort(([tagA], [tagB]) => tagA.localeCompare(tagB))
+        .forEach(([tag, distribution]) => {
+            const tagHeading = document.createElement('h4');
+            tagHeading.textContent = tag;
+            degreeSection.appendChild(tagHeading);
+            const degreeChart = document.createElement('div');
+            degreeChart.className = 'stats-chart stats-degree-chart';
+            const maxDegreeCount = Math.max(...Object.values(distribution));
+            Object.entries(distribution)
+                .sort(([degreeA], [degreeB]) => Number(degreeA) - Number(degreeB))
+                .forEach(([degree, count]) => {
+                    const row = document.createElement('div');
+                    row.className = 'stats-chart-row';
+                    row.title = `${count} ${tag} node${count === 1 ? '' : 's'} with ${degree} edge${degree === '1' ? '' : 's'}`;
+                    const degreeLabel = document.createElement('span');
+                    degreeLabel.className = 'stats-chart-label';
+                    degreeLabel.textContent = degree;
+                    const bar = document.createElement('span');
+                    bar.className = 'stats-chart-bar';
+                    bar.style.width = `${(count / maxDegreeCount) * 100}%`;
+                    const countLabel = document.createElement('span');
+                    countLabel.className = 'stats-chart-count';
+                    countLabel.textContent = count;
+                    row.append(degreeLabel, bar, countLabel);
+                    makeNavigable(row, new Set(nodes
+                        .filter(node => Array.isArray(node.tags) && node.tags.includes(tag) &&
+                            degreesByNodeId[node.id] === Number(degree))
+                        .map(node => node.id)));
+                    degreeChart.appendChild(row);
+                });
+            degreeSection.appendChild(degreeChart);
+        });
+    if (Object.keys(degreesByTag).length === 0) degreeSection.textContent = 'No tagged nodes.';
+
+    const componentsBySize = {};
+    getSubgraphs(nodes, links).forEach(component => {
+        if (!componentsBySize[component.length]) componentsBySize[component.length] = [];
+        componentsBySize[component.length].push(component);
+    });
+
+    const componentsSection = createStatSection('Components by node count');
+    const chart = document.createElement('div');
+    chart.className = 'stats-chart';
+    const maxCount = Math.max(...Object.values(componentsBySize).map(components => components.length));
+    Object.entries(componentsBySize)
+        .sort(([sizeA], [sizeB]) => Number(sizeA) - Number(sizeB))
+        .forEach(([size, components]) => {
+            const count = components.length;
+            let selectedIndex = -1;
+            const row = document.createElement('div');
+            row.className = 'stats-chart-row stats-navigable';
+            row.tabIndex = 0;
+            row.setAttribute('role', 'button');
+            const sizeLabel = document.createElement('span');
+            sizeLabel.className = 'stats-chart-label';
+            sizeLabel.textContent = size;
+            const bar = document.createElement('span');
+            bar.className = 'stats-chart-bar';
+            bar.style.width = `${(count / maxCount) * 100}%`;
+            bar.title = `${count} component${count === 1 ? '' : 's'} with ${size} node${size === '1' ? '' : 's'}`;
+            row.title = bar.title;
+            const countLabel = document.createElement('span');
+            countLabel.className = 'stats-chart-count';
+            countLabel.textContent = count;
+            row.append(sizeLabel, bar, countLabel);
+            const bucketNodeIds = new Set(components.flat());
+            const selectNextComponent = () => {
+                selectedIndex = (selectedIndex + 1) % components.length;
+                const component = components[selectedIndex];
+                statsSelectedNodeIds = new Set(component);
+                statsHoveredNodeIds = null;
+                row.title = `Component ${selectedIndex + 1} of ${count}; click to show the next`;
+                refreshGraph();
+                panToNodeIds(statsSelectedNodeIds);
+            };
+            row.addEventListener('mouseenter', () => {
+                statsHoveredNodeIds = bucketNodeIds;
+                refreshGraph();
+            });
+            row.addEventListener('mouseleave', () => {
+                statsHoveredNodeIds = null;
+                refreshGraph();
+            });
+            row.addEventListener('focus', () => {
+                statsHoveredNodeIds = bucketNodeIds;
+                refreshGraph();
+            });
+            row.addEventListener('blur', () => {
+                statsHoveredNodeIds = null;
+                refreshGraph();
+            });
+            row.addEventListener('click', selectNextComponent);
+            row.addEventListener('keydown', event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    selectNextComponent();
+                }
+            });
+            chart.appendChild(row);
+        });
+    componentsSection.appendChild(chart);
 }
 
 function setupSearch() {
@@ -451,6 +820,7 @@ function setupSearch() {
             openSidebarSection(searchSection);
             focusSearchInput();
         } else if (e.key === 'Escape') {
+            if (!importModal.hidden) return;
             hideSidebar();
         }
     });
@@ -525,7 +895,7 @@ function renderGroups() {
         tagInput.value = group.tag;
         tagInput.addEventListener('input', e => {
             group.tag = e.target.value;
-            refreshGraph();
+            commitWorkspaceChange({groupsChanged: true});
         });
 
         // Add property button
@@ -544,7 +914,7 @@ function renderGroups() {
         delBtn.textContent = '✕';
         delBtn.addEventListener('click', () => {
             groups.splice(idx, 1);
-            renderGroups();
+            commitWorkspaceChange({groupsChanged: true, renderGroupsList: true});
         });
 
         groupDiv.appendChild(handle);
@@ -617,7 +987,7 @@ function createGroupPropertyModal(group, onClose) {
                     input.value = group.colour || '#b3b3b3';
                     input.addEventListener('input', e => {
                         group.colour = e.target.value;
-                        refreshGraph();
+                        commitWorkspaceChange({groupsChanged: true});
                     });
                 } else if (key === 'radius') {
                     input = document.createElement('input');
@@ -628,7 +998,7 @@ function createGroupPropertyModal(group, onClose) {
                     input.style.width = '60px';
                     input.addEventListener('input', e => {
                         group.radius = parseFloat(e.target.value) || 1;
-                        refreshGraph();
+                        commitWorkspaceChange({groupsChanged: true});
                     });
                 }
                 // Remove button
@@ -638,7 +1008,7 @@ function createGroupPropertyModal(group, onClose) {
                 removeBtn.addEventListener('click', () => {
                     delete group[key];
                     renderProps();
-                    refreshGraph();
+                    commitWorkspaceChange({groupsChanged: true});
                 });
                 row.appendChild(label);
                 row.appendChild(input);
@@ -670,7 +1040,7 @@ function createGroupPropertyModal(group, onClose) {
             group.radius = 1;
         }
         renderProps();
-        refreshGraph();
+        commitWorkspaceChange({groupsChanged: true});
         propSelect.value = '';
     });
     addPropDiv.appendChild(propSelect);
@@ -695,7 +1065,7 @@ function createGroupPropertyModal(group, onClose) {
 function setupGroups() {
     addGroupBtn.addEventListener('click', () => {
         groups.push({tag: ''});
-        renderGroups();
+        commitWorkspaceChange({groupsChanged: true, renderGroupsList: true});
     });
 
     renderGroups();
@@ -709,7 +1079,7 @@ function setupGroups() {
                 newGroups.push(groups[origIdx]);
             });
             groups = newGroups;
-            renderGroups();
+            commitWorkspaceChange({groupsChanged: true, renderGroupsList: true});
         }
     });
 }
@@ -728,12 +1098,21 @@ function graphOnZoom(zoom) {
 }
 
 function graphOnNodeClick(node, _event) {
+    clearStatsHighlight();
     showSidebar();
     showSearchResult(node.name);
 }
 
 function graphOnBackgroundClick(_event) {
+    clearStatsHighlight();
     hideSidebar();
+}
+
+function clearStatsHighlight() {
+    if (!statsHoveredNodeIds && !statsSelectedNodeIds) return;
+    statsHoveredNodeIds = null;
+    statsSelectedNodeIds = null;
+    refreshGraph();
 }
 
 function refreshGraph() {
@@ -743,7 +1122,20 @@ function refreshGraph() {
         return;
     }
     Graph.nodeVal(n => getGroupPropertyFromTags(n.tags, "radius"));
-    Graph.nodeColor(n => getGroupPropertyFromTags(n.tags, "colour"));
+    Graph.nodeColor(n => {
+        const highlightedNodeIds = statsHoveredNodeIds || statsSelectedNodeIds;
+        return highlightedNodeIds && highlightedNodeIds.has(n.id)
+            ? STATS_HIGHLIGHT_COLOUR
+            : getGroupPropertyFromTags(n.tags, "colour");
+    });
+    Graph.linkColor(link => {
+        const highlightedNodeIds = statsHoveredNodeIds || statsSelectedNodeIds;
+        const sourceId = typeof link.source === 'object' ? link.source.id : link.source;
+        const targetId = typeof link.target === 'object' ? link.target.id : link.target;
+        return highlightedNodeIds && highlightedNodeIds.has(sourceId) && highlightedNodeIds.has(targetId)
+            ? STATS_HIGHLIGHT_COLOUR
+            : LINK_COLOUR;
+    });
 }
 
 function refreshGraphData() {
@@ -752,6 +1144,7 @@ function refreshGraphData() {
         nodes: Array.isArray(workingDataset.nodes) ? workingDataset.nodes : [],
         links: Array.isArray(workingDataset.links) ? workingDataset.links : []
     };
+    assignParallelLinkCurvatures(safeDataset.links);
     Graph.graphData(safeDataset);
 
     // Only run subgraph logic if there are nodes
@@ -768,6 +1161,7 @@ function setupGraph() {
     Graph.nodeLabel(null);
     Graph.linkColor(() => LINK_COLOUR);
     Graph.linkWidth(2);
+    Graph.linkCurvature(link => link._parallelCurvature || 0);
     Graph.linkLabel(null);
 
     Graph.d3Force('center', null);
@@ -789,21 +1183,11 @@ function setupGraph() {
 }
 
 function updateDatasets() {
-    const decodedDatasets = datasets.map(ds => {
-        if (!ds.base64) return null;
-        try {
-            const jsonStr = Base64.decode(ds.base64);
-            return JSON.parse(jsonStr);
-        } catch (e) {
-            alert(`Error: Failed to decode dataset "${ds.name}". It will be skipped.`);
-            return null;
-        }
-    }).filter(ds => ds !== null);
-
-    const merged = mergeDatasets(decodedDatasets);
+    const merged = mergeDatasets(datasets.map(dataset => dataset.graph));
     if (merged && Array.isArray(merged.nodes) && Array.isArray(merged.links)) {
         workingDataset = merged;
         refreshGraphData();
+        updateStats();
     }
 }
 
@@ -818,27 +1202,23 @@ function refreshDatasetList() {
         nameInput.type = 'text';
         nameInput.className = 'dataset-name-input ignore-elements';
         nameInput.value = ds.name;
-        nameInput.addEventListener('input', e => {
-            ds.name = e.target.value;
+        nameInput.addEventListener('change', e => {
+            const name = e.target.value.trim();
+            if (!name) {
+                e.target.value = ds.name;
+                return;
+            }
+            ds.name = name;
+            commitWorkspaceChange();
         });
         
         const downloadBtn = document.createElement('button');
         downloadBtn.className = 'dataset-download-btn ignore-elements';
         downloadBtn.title = 'Download dataset';
-        downloadBtn.innerHTML = '&#x2B07;'; // Down arrow
+        downloadBtn.setAttribute('aria-label', 'Download dataset');
+        downloadBtn.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m0 0 5-5m-5 5-5-5M5 19h14"/></svg>';
         downloadBtn.addEventListener('click', () => {
-            if (!ds.base64) alert("Error: No data to download.");
-
-            let dataObj;
-            try {
-                const jsonStr = Base64.decode(ds.base64);
-                dataObj = JSON.parse(jsonStr);
-            } catch (e) {
-                alert(`Error: Failed to decode dataset "${ds.name}". Download aborted.`);
-                return;
-            }
-
-            saveFile(dataObj, ds.name || 'dataset.json');
+            downloadJson(ds.graph, ds.name || 'dataset.json');
         });
 
         const delBtn = document.createElement('button');
@@ -847,147 +1227,38 @@ function refreshDatasetList() {
         delBtn.textContent = '✕';
         delBtn.addEventListener('click', () => {
             datasets.splice(idx, 1);
-            refreshDatasetList();
+            commitWorkspaceChange({data: true});
         });
 
         div.appendChild(nameInput);
         div.appendChild(downloadBtn);
         div.appendChild(delBtn);
-        console.log(downloadBtn)
         datasetList.appendChild(div);
     });
 }
 
-function mergeDatasets(datasets) {
-    function isEmptyValue(val) {
-        if (val === null || val === undefined) return true;
-        if (typeof val === 'string' && val.trim() === '') return true;
-        if (Array.isArray(val) && val.length === 0) return true;
-        return typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length === 0;
-    }
-
-    if (!Array.isArray(datasets) || datasets.length === 0) {
-        return {nodes: [], links: []};
-    }
-
-    // Priority: last in array is highest, so process in reverse
-    const nodeMap = {};
-    const linkMap = {};
-
-    // Helper to generate a key for undirected links
-    function undirectedLinkKey(source, target, name) {
-        const [a, b] = [source, target].sort();
-        return `${a}|${b}|${name || ''}`;
-    }
-
-    for (let i = datasets.length - 1; i >= 0; i--) {
-        const dataset = datasets[i];
-        if (!dataset || !Array.isArray(dataset.nodes) || !Array.isArray(dataset.links)) {
-            alert('Invalid datum format, skipping: ' + JSON.stringify(dataset));
-            continue;
-        }
-        // Merge nodes by id, with negative id logic
-        dataset.nodes.forEach(node => {
-            if (typeof node.id === 'string' && node.id.startsWith('-')) {
-                // Remove the positive version if it exists, do not add the negative node
-                const posId = node.id.slice(1);
-                if (nodeMap[posId]) {
-                    delete nodeMap[posId];
-                }
-
-                Object.keys(linkMap).forEach(linkKey => {
-                    const link = linkMap[linkKey];
-                    if (link.source === posId || link.target === posId) {
-                        delete linkMap[linkKey];
-                    }
-                });
-
-                return;
-            }
-            if (!nodeMap[node.id]) {
-                nodeMap[node.id] = {...node};
-            } else {
-                const existing = nodeMap[node.id];
-                const merged = {...existing};
-                // Merge all properties except tags
-                for (const key of Object.keys(node)) {
-                    if (key === 'tags') continue;
-                    const newVal = node[key];
-                    if (!isEmptyValue(newVal)) {
-                        merged[key] = newVal;
-                    }
-                }
-                // Merge tags as before
-                const existingTags = Array.isArray(existing.tags) ? existing.tags : [];
-                const newTags = Array.isArray(node.tags) ? node.tags : [];
-                let mergedTags = Array.from(new Set([...existingTags, ...newTags]));
-                newTags.forEach(tag => {
-                    if (typeof tag === 'string' && tag.startsWith('-')) {
-                        const posTag = tag.slice(1);
-                        mergedTags = mergedTags.filter(t => t !== posTag);
-                    }
-                });
-                mergedTags = mergedTags.filter(t => !(typeof t === 'string' && t.startsWith('-')));
-                merged.tags = mergedTags;
-                nodeMap[node.id] = merged;
-            }
-        });
-        // Merge links by unique key (undirected, source-target-name)
-        dataset.links.forEach(link => {
-            const isNegative = typeof link.name === 'string' && link.name.startsWith('-');
-            const baseName = isNegative ? link.name.slice(1) : link.name;
-            const key = undirectedLinkKey(link.source, link.target, baseName);
-            if (isNegative) {
-                if (linkMap[key]) {
-                    delete linkMap[key];
-                }
-            } else {
-                if (!linkMap[key]) {
-                    linkMap[key] = {...link};
-                } else {
-                    const existing = linkMap[key];
-                    const merged = {...existing};
-                    for (const prop of Object.keys(link)) {
-                        const newVal = link[prop];
-                        if (!isEmptyValue(newVal)) {
-                            merged[prop] = newVal;
-                        }
-                    }
-                    linkMap[key] = merged;
-                }
-            }
-        });
-
-
-    }
-
-    const mergedNodes = Object.values(nodeMap);
-    const mergedLinks = Object.values(linkMap);
-
-    return {nodes: mergedNodes, links: mergedLinks};
-}
-
 function setupDatasets() {
-    uploadDatasetBtn.addEventListener('change', (event) => {
-        const files = event.target.files;
+    uploadDatasetBtn.addEventListener('change', async event => {
+        const files = [...event.target.files];
         if (!files || files.length === 0) return;
-
-        for (let i = 0; i < files.length; i++) {
-            const file = files[i];
-            const reader = new FileReader();
-            reader.onload = e => {
-                const text = e.target.result;
-                // const jsonData = JSON.parse(text);
-                const base64Data = Base64.encode(text);
-                datasets.push({name: file.name, base64: base64Data});
-                refreshDatasetList();
-            };
-
-            reader.readAsText(file, 'UTF-8');
+        try {
+            const imported = await Promise.all(files.map(async file => {
+                const graph = JSON.parse(await file.text());
+                return createDataset(file.name, graph);
+            }));
+            datasets.push(...imported);
+            commitWorkspaceChange({data: true});
+            dataStatus.textContent = `Added ${imported.length} dataset${imported.length === 1 ? '' : 's'}.`;
+            dataStatus.className = 'storage-status storage-status-success';
+        } catch (error) {
+            dataStatus.textContent = `Dataset import failed: ${error.message}`;
+            dataStatus.className = 'storage-status storage-status-error';
+        } finally {
+            event.target.value = '';
         }
     });
 
-    updateDatasetsBtn.addEventListener('click', updateDatasets);
+    updateDatasetsBtn.addEventListener('click', () => commitWorkspaceChange({data: true, renderDataList: false}));
 
     new Sortable(datasetList, {
         filter: '.ignore-elements', preventOnFilter: false, animation: 150, onUpdate: (_evt) => {
@@ -999,136 +1270,237 @@ function setupDatasets() {
             });
 
             datasets = newDatasets;
-            refreshDatasetList();
+            commitWorkspaceChange({data: true});
         }
     });
 }
 
-async function saveIDB(items) {
-    (await db).put("app", items, "state");
+function selectedExportSections() {
+    return [
+        [storeDataCheckbox, 'data'],
+        [storeGroupsCheckbox, 'groups'],
+        [storeForcesCheckbox, 'forces'],
+        [storeLabelsCheckbox, 'labels']
+    ].filter(([checkbox]) => checkbox.checked).map(([, section]) => section);
 }
 
-async function loadIDB() {
-    return ((await db).get("app", "state")) || {};
-}
-
-function saveFile(obj, filename) {
-    const downloadElement = document.createElement('a');
-    downloadElement.setAttribute('href', 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(obj)));
-    downloadElement.setAttribute('download', filename);
-
-    downloadElement.style.display = 'none';
-    document.body.appendChild(downloadElement);
-    downloadElement.click();
-    document.body.removeChild(downloadElement);
-}
-
-function applyStorageItems(items) {
-    if (items.data) {
-        datasets = items.data;
-        refreshDatasetList();
-        updateDatasets();
-    }
-    if (items.groups) {
-        groups = items.groups;
-        renderGroups();
-    }
-    if (items.forces) {
-        forces = items.forces;
-        // setupForces();
-    }
-    if (items.labels) {
-        labels = items.labels;
-        // setupLabels();
+function updateStorageStatus({state, savedAt, error}) {
+    storageSaveStatus.className = 'storage-status';
+    if (state === 'saving') {
+        storageSaveStatus.textContent = 'Saving…';
+    } else if (state === 'saved') {
+        storageSaveStatus.textContent = 'Saved locally';
+        storageSaveStatus.classList.add('storage-status-success');
+        storageSavedAt.textContent = `Last saved ${savedAt.toLocaleString()}`;
+    } else if (state === 'failed') {
+        storageSaveStatus.textContent = `Save failed: ${error.message}`;
+        storageSaveStatus.classList.add('storage-status-error');
     }
 }
 
-function buildStorageItems() {
-    const items = {};
-    items.autoload = storeAutoloadCheckbox.checked;
-    if (storeDataCheckbox.checked) {
-        items.data = datasets;
-    }
-    if (storeGroupsCheckbox.checked) {
-        items.groups = groups;
-    }
-    if (storeForcesCheckbox.checked) {
-        items.forces = forces;
-    }
-    if (storeLabelsCheckbox.checked) {
-        items.labels = labels;
-    }
-    return items;
+function applySnapshot(snapshot, selectedSections) {
+    validateWorkspace(snapshot);
+    const nextState = applyWorkspaceSections(getAppState(), snapshot, selectedSections);
+    setAppState(nextState);
+    scheduleWorkspaceSave();
 }
 
-function setupStorage() {
-    const url = new URL(window.location);
+function closeImportPreview() {
+    pendingImportWorkspace = null;
+    importModal.hidden = true;
+    importError.textContent = '';
+    importWorkspaceBtn.value = '';
+}
 
-    const autosave = url.searchParams.has("autosave");
-    const state = url.searchParams.get("state");
+function openImportPreview(snapshot) {
+    const validation = validateWorkspace(snapshot);
+    pendingImportWorkspace = snapshot;
+    importSummary.innerHTML = '';
+    const created = document.createElement('p');
+    created.textContent = `Created: ${snapshot.createdAt ? new Date(snapshot.createdAt).toLocaleString() : 'Unknown'}`;
+    const version = document.createElement('p');
+    version.textContent = `Format version: ${snapshot.version}`;
+    importSummary.append(created, version);
+    if (snapshot.sections.data) {
+        const datasetsSummary = document.createElement('p');
+        const names = snapshot.sections.data.datasets.map(dataset => dataset.name);
+        datasetsSummary.textContent = `${names.length} dataset${names.length === 1 ? '' : 's'}: ${names.join(', ') || 'none'}`;
+        importSummary.appendChild(datasetsSummary);
+    }
+    importSections.innerHTML = '';
+    validation.sections.forEach(section => {
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = section;
+        checkbox.checked = true;
+        label.append(checkbox, section[0].toUpperCase() + section.slice(1));
+        importSections.appendChild(label);
+    });
+    importModal.hidden = false;
+    confirmWorkspaceImport.focus();
+}
 
-    url.searchParams.delete("autosave");
-    url.searchParams.delete("state");
+async function setupStorage() {
+    try {
+        workspaceStore = new WorkspaceStore();
+        workspaceAutosave = createAutosave({store: workspaceStore, getState: getAppState, onStatus: updateStorageStatus});
+        const preferences = await workspaceStore.loadPreferences();
+        const exportSections = preferences.exportSections || WORKSPACE_SECTIONS;
+        [
+            [storeDataCheckbox, 'data'],
+            [storeGroupsCheckbox, 'groups'],
+            [storeForcesCheckbox, 'forces'],
+            [storeLabelsCheckbox, 'labels']
+        ].forEach(([checkbox, section]) => { checkbox.checked = exportSections.includes(section); });
 
-    if (state) {
-        const fetchUrl = PROXY_URL + encodeURIComponent(state);
-        fetch(fetchUrl).then(response => {
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
+        try {
+            const {workspace, migrated} = await workspaceStore.migrateLegacyStorage();
+            if (workspace) {
+                applySnapshot(workspace, Object.keys(workspace.sections));
+                await workspaceStore.save(createWorkspace(getAppState()));
+                storageSaveStatus.textContent = migrated ? 'Legacy workspace migrated' : 'Workspace restored';
+                storageSaveStatus.className = 'storage-status storage-status-success';
+                if (workspace.createdAt) storageSavedAt.textContent = `Saved snapshot from ${new Date(workspace.createdAt).toLocaleString()}`;
+            } else {
+                storageSaveStatus.textContent = 'No saved workspace yet';
             }
-            return response.json();
-        }).then(data => {
-            applyStorageItems(data);
-            if (autosave) {
-                saveIDB(data);
-            }
-            history.replaceState(null, "", url);
-        }).catch(err => {
-            alert(`Failed to load state from URL: ${err.message}`);
+        } catch (error) {
+            storageSaveStatus.textContent = `Workspace restore failed: ${error.message}`;
+            storageSaveStatus.className = 'storage-status storage-status-error';
+            legacyRecovery.hidden = !(await workspaceStore.getLegacyState());
+        }
+        persistenceReady = true;
+    } catch (error) {
+        storageSaveStatus.textContent = `Local storage unavailable: ${error.message}`;
+        storageSaveStatus.className = 'storage-status storage-status-error';
+    }
+
+    document.querySelectorAll('#storage-options input').forEach(checkbox => {
+        checkbox.addEventListener('change', () => {
+            workspaceStore?.savePreferences({exportSections: selectedExportSections()}).catch(error => {
+                storageFileStatus.textContent = `Could not save export preferences: ${error.message}`;
+                storageFileStatus.className = 'storage-status storage-status-error';
+            });
         });
-    } else {
-        loadIDB().then(items => {
-            if (items.autoload) {
-                applyStorageItems(items);
-            }
-        });
-    }
-
-    saveLocalBtn.addEventListener('click', () => {
-        saveIDB(buildStorageItems()).then(() => alert("Saved to local storage."));
-    });
-    loadLocalBtn.addEventListener('click', () => {
-        loadIDB().then(applyStorageItems);
     });
 
-    saveFileBtn.addEventListener('click', () => {
-        const time = new Date().toISOString().replace(/[:.]/g, '-');
-        saveFile(buildStorageItems(), `umsugraph-state-${time}.json`);
+    exportWorkspaceBtn.addEventListener('click', () => {
+        try {
+            const sections = selectedExportSections();
+            const snapshot = createWorkspace(getAppState(), sections);
+            const time = snapshot.createdAt.replace(/[:.]/g, '-');
+            downloadJson(snapshot, `umsugraph-workspace-${time}.json`);
+            storageFileStatus.textContent = `Exported ${sections.length} section${sections.length === 1 ? '' : 's'}.`;
+            storageFileStatus.className = 'storage-status storage-status-success';
+        } catch (error) {
+            storageFileStatus.textContent = error.message;
+            storageFileStatus.className = 'storage-status storage-status-error';
+        }
     });
 
-    loadFileBtn.addEventListener('change', event => {
+    importWorkspaceBtn.addEventListener('change', async event => {
         const file = event.target.files[0];
         if (!file) return;
-        const reader = new FileReader();
-        reader.onload = e => {
-            try {
-                const text = e.target.result;
-                const items = JSON.parse(text);
-                applyStorageItems(items);
-            } catch (err) {
-                alert(`Failed to load file. Error: ${err.message}`);
-            }
-        };
-
-        reader.readAsText(file, 'UTF-8');
+        try {
+            openImportPreview(await readJsonFile(file));
+        } catch (error) {
+            storageFileStatus.textContent = `Import failed: ${error.message}`;
+            storageFileStatus.className = 'storage-status storage-status-error';
+            event.target.value = '';
+        }
     });
+
+    cancelWorkspaceImport.addEventListener('click', closeImportPreview);
+    importModal.addEventListener('click', event => {
+        if (event.target === importModal) closeImportPreview();
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !importModal.hidden) closeImportPreview();
+    });
+    confirmWorkspaceImport.addEventListener('click', () => {
+        try {
+            const sections = [...importSections.querySelectorAll('input:checked')].map(input => input.value);
+            applySnapshot(pendingImportWorkspace, sections);
+            storageFileStatus.textContent = `Imported ${sections.length} section${sections.length === 1 ? '' : 's'}.`;
+            storageFileStatus.className = 'storage-status storage-status-success';
+            closeImportPreview();
+        } catch (error) {
+            importError.textContent = error.message;
+        }
+    });
+
+    resetWorkspaceBtn.addEventListener('click', async () => {
+        if (!confirm('Reset the current workspace and remove its browser save?')) return;
+        try {
+            persistenceReady = false;
+            setAppState({datasets: [], groups: structuredClone(DEFAULT_GROUPS), forces: {}, labels: {}});
+            await workspaceStore?.clear();
+            storageSaveStatus.textContent = 'Workspace reset';
+            storageSaveStatus.className = 'storage-status storage-status-success';
+            storageSavedAt.textContent = '';
+        } catch (error) {
+            updateStorageStatus({state: 'failed', error});
+        } finally {
+            persistenceReady = Boolean(workspaceStore);
+        }
+    });
+
+    copyShareLinkBtn.addEventListener('click', async () => {
+        try {
+            const shareUrl = createShareUrl(shareSourceUrl.value);
+            await navigator.clipboard.writeText(shareUrl);
+            storageShareStatus.textContent = 'Share link copied.';
+            storageShareStatus.className = 'storage-status storage-status-success';
+        } catch (error) {
+            storageShareStatus.textContent = `Could not create share link: ${error.message}`;
+            storageShareStatus.className = 'storage-status storage-status-error';
+        }
+    });
+
+    downloadLegacyBtn.addEventListener('click', async () => {
+        const legacy = await workspaceStore?.getLegacyState();
+        if (legacy) downloadJson(legacy, 'umsugraph-legacy-state.json');
+    });
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') workspaceAutosave?.flush().catch(() => {});
+    });
+
+    async function loadSharedWorkspace(remoteUrl) {
+        const pageUrl = new URL(window.location.href);
+        retrySharedWorkspaceBtn.hidden = true;
+        storageShareStatus.textContent = 'Loading shared workspace…';
+        try {
+            const snapshot = await fetchRemoteWorkspace(remoteUrl, PROXY_URL);
+            applySnapshot(snapshot, Object.keys(snapshot.sections));
+            await workspaceAutosave?.flush();
+            pageUrl.searchParams.delete('workspace');
+            pageUrl.searchParams.delete('state');
+            pageUrl.searchParams.delete('autosave');
+            history.replaceState(null, '', pageUrl);
+            storageShareStatus.textContent = 'Shared workspace loaded.';
+            storageShareStatus.className = 'storage-status storage-status-success';
+        } catch (error) {
+            storageShareStatus.textContent = error.message;
+            storageShareStatus.className = 'storage-status storage-status-error';
+            retrySharedWorkspaceBtn.hidden = false;
+        }
+    }
+    const pageUrl = new URL(window.location.href);
+    const remoteUrl = pageUrl.searchParams.get('workspace') || pageUrl.searchParams.get('state');
+    if (remoteUrl) {
+        retrySharedWorkspaceBtn.addEventListener('click', () => loadSharedWorkspace(remoteUrl));
+        await loadSharedWorkspace(remoteUrl);
+    }
 }
 
 setupDatasets();
 setupGroups();
 // setupForces();
 // setupLabels();
-setupStorage();
 setupSearch();
 setupSidebar();
 setupGraph();
+updateStats();
+await setupStorage();

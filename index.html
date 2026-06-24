@@ -8,9 +8,8 @@
     <script src="https://d3js.org/d3.v7.min.js"></script>
     <script src="//cdn.jsdelivr.net/npm/force-graph"></script>
     <script src="//cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
-    <script src="//cdn.jsdelivr.net/npm/js-base64@3.7.8/base64.min.js"></script>
     <script src="//cdn.jsdelivr.net/npm/idb@8/build/umd.js"></script>
-    <script defer src="index.js"></script>
+    <script type="module" src="index.js"></script>
 
     <link href="assets/favicon.svg" rel="icon" type="image/svg+xml">
     <link href='//fonts.googleapis.com/css?family=Inter' rel='stylesheet'>
@@ -26,6 +25,7 @@
         <label class="nice-button" for="upload-dataset-btn">Upload File</label>
         <input accept="application/JSON" id="upload-dataset-btn" multiple type="file">
         <button class="nice-button" id="update-datasets-btn" type="button">Update</button>
+        <div id="data-status" class="storage-status" role="status"></div>
     </details>
     <details class="sidebar-section" id="groups-section">
         <summary>Groups</summary>
@@ -40,42 +40,45 @@
         <summary>Labels</summary>
         <p>Coming soon!</p>
     </details>
+    <details class="sidebar-section" id="stats-section">
+        <summary>Stats</summary>
+        <div id="stats-content"></div>
+    </details>
     <details class="sidebar-section" id="storage-section">
         <summary>Storage</summary>
-        <div id="storage-options">
-            <div>
-                <input id="store-autoload-checkbox" type="checkbox">
-                <label for="store-autoload-checkbox">Autoload</label>
-            </div>
-            <div>
-                <input id="store-data-checkbox" type="checkbox">
-                <label for="store-data-checkbox">Data</label>
-            </div>
-            <div>
-                <input id="store-groups-checkbox" type="checkbox">
-                <label for="store-groups-checkbox">Groups</label>
-            </div>
-            <div>
-                <input id="store-forces-checkbox" type="checkbox">
-                <label for="store-forces-checkbox">Forces</label>
-            </div>
-            <div>
-                <input id="store-labels-checkbox" type="checkbox">
-                <label for="store-labels-checkbox">Labels</label>
-            </div>
+        <div class="storage-block">
+            <div class="storage-block-label">Browser workspace</div>
+            <div id="storage-save-status" class="storage-status" role="status">Starting local storage…</div>
+            <div id="storage-saved-at" class="storage-meta"></div>
+            <button class="nice-button storage-danger" id="reset-workspace-btn" type="button">Reset workspace</button>
         </div>
         <div class="storage-block">
-            <div class="storage-block-label">File</div>
-            <div class="fieldset-buttons">
-                <button class="nice-button" id="save-file-btn" type="button">Download</button>
-                <label class="nice-button" for="load-file-btn" style="margin:0;">Upload</label>
-                <input accept="application/JSON" id="load-file-btn" type="file" style="display:none;">
+            <div class="storage-block-label">Export / Import</div>
+            <div id="storage-options" class="storage-options">
+                <label><input id="store-data-checkbox" type="checkbox" checked>Data</label>
+                <label><input id="store-groups-checkbox" type="checkbox" checked>Groups</label>
+                <label><input id="store-forces-checkbox" type="checkbox" checked>Forces</label>
+                <label><input id="store-labels-checkbox" type="checkbox" checked>Labels</label>
             </div>
-            <div class="storage-block-label">Browser</div>
             <div class="fieldset-buttons">
-                <button class="nice-button" id="save-local-btn" type="button">Save</button>
-                <button class="nice-button" id="load-local-btn" type="button">Load</button>
+                <button class="nice-button" id="export-workspace-btn" type="button">Download snapshot</button>
+                <label class="nice-button" for="import-workspace-btn">Import snapshot</label>
+                <input accept="application/json,.json" id="import-workspace-btn" type="file" hidden>
             </div>
+            <div id="storage-file-status" class="storage-status" role="status"></div>
+        </div>
+        <div class="storage-block">
+            <div class="storage-block-label">Share</div>
+            <p class="storage-meta">Paste a snapshot link from Dropbox, Google Drive, OneDrive, or GitHub.</p>
+            <input id="share-source-url" class="storage-text-input" type="url" placeholder="https://…">
+            <button class="nice-button" id="copy-share-link-btn" type="button">Copy share link</button>
+            <button class="nice-button" id="retry-shared-workspace-btn" type="button" hidden>Retry shared workspace</button>
+            <div id="storage-share-status" class="storage-status" role="status"></div>
+        </div>
+        <div class="storage-block" id="legacy-recovery" hidden>
+            <div class="storage-block-label">Legacy recovery</div>
+            <p class="storage-meta">The previous saved state could not be migrated.</p>
+            <button class="nice-button" id="download-legacy-btn" type="button">Download legacy state</button>
         </div>
     </details>
     <details class="sidebar-section" id="search-section">
@@ -86,6 +89,18 @@
         </div>
         <div id="search-result">Search a node to see its description here.</div>
     </details>
+</div>
+<div id="workspace-import-modal" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="workspace-import-title">
+        <h2 id="workspace-import-title">Import workspace snapshot</h2>
+        <div id="workspace-import-summary"></div>
+        <div id="workspace-import-sections" class="storage-options"></div>
+        <div id="workspace-import-error" class="storage-status storage-status-error" role="alert"></div>
+        <div class="modal-actions">
+            <button class="nice-button" id="cancel-workspace-import" type="button">Cancel</button>
+            <button class="nice-button" id="confirm-workspace-import" type="button">Import selected</button>
+        </div>
+    </div>
 </div>
 <div id="graph"></div>
 </body>
