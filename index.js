@@ -23,8 +23,6 @@ const sidebarToggleButton = document.getElementById("sidebar-toggle");
 
 const dataSection = document.getElementById('data-section');
 const groupsSection = document.getElementById('groups-section');
-const forcesSection = document.getElementById('forces-section');
-const labelsSection = document.getElementById('labels-section');
 const statsSection = document.getElementById('stats-section');
 const storageSection = document.getElementById('storage-section');
 const searchSection = document.getElementById('search-section');

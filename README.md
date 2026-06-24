@@ -1,17 +1,5 @@
 # TODO
-## Workspace storage
 
-The current workspace is saved automatically in IndexedDB. Versioned workspace snapshots can be exported with any combination of Data, Groups, Forces and Labels, then selectively imported later. Dataset sources remain separate and ordered inside the Data section.
-
-Remote snapshot sharing supports user-hosted files from Dropbox, Google Drive, OneDrive and GitHub. The application stores only the remote file URL; it does not upload snapshot data to the application server.
-
-Run the state, merge and remote-policy tests with:
-
-```sh
-npm test
-```
-
-### General
 - get node/link font family, font size and opacity feedback
 - hover effects
 - mobile: needs to be able to drag nodes when zoomed out
