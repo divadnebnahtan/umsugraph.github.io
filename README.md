@@ -43,3 +43,7 @@
 - advanced filters (tags, degree, ...)
 - temp highlight search result node
 - clear search when datasets updated?
+
+## Module boundaries
+
+`index.js` connects the UI and graph renderer. `graph-data.js` transforms datasets, `workspace-state.js` handles serializable workspace state, and `workspace-storage.js` owns browser persistence. Keep these modules independent of page markup so their Node tests remain usable. `api/proxy.js` provides the hosted proxy. Page styles and the favicon live under `assets/`; imported datasets remain workspace data rather than static application assets. Run `npm test` for the existing data, storage, and proxy checks.
